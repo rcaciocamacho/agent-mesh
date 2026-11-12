@@ -95,3 +95,41 @@ con valores por defecto que reproducen el comportamiento anterior. El cliente
   duplica; borrar la columna es una migración destructiva que se decide aparte.
 - **Rotación efectiva del token `legacy`**: hace falta repartir los tokens por
   agente a los listeners; el servicio ya soporta el corte (`KB_ALLOW_LEGACY=0`).
+
+## 6. Cómo se conecta cada agente por MCP
+
+El servidor MCP es **stdio y sin dependencias**: `scripts/mcp_server.py` usa solo
+la librería estándar y `client/client.py` (stdlib puro). Cada host lanza su
+propio proceso apuntando al mismo servicio HTTP:
+
+```bash
+KB_BASE=http://192.168.0.45:8084 KB_TOKEN=*** \
+  python3 /ruta/agent-mesh/scripts/mcp_server.py
+```
+
+Verificación (una sola orden, exige datos reales, no solo "conecta"):
+
+```bash
+KB_BASE=... KB_TOKEN=*** ./scripts/mcp_probe.sh
+# OK  servidor=agent-mesh herramientas=6 (...) busqueda_control=2 resultado(s)
+```
+
+### Hermes (incluido el rack y el móvil)
+
+`hermes config set mcp_servers.agent_mesh.command /ruta/mcp_run.sh` +
+`hermes config set mcp_servers.agent_mesh.enabled true`, y comprobar con
+`hermes mcp test agent_mesh` (debe anunciar 6 herramientas). El lanzador
+`mcp_run.sh` usa la ruta **absoluta** del intérprete: los one-shot de JARVIS
+heredan un `PATH` mínimo y no encuentran intérpretes de usuario.
+
+**Pitfall en Termux/Android:** el SDK `mcp` necesita `rpds-py` (Rust) y, desde
+2.x, `opentelemetry`; ninguno compila ahí. Con `mcp==1.9.4` instalado como
+`--no-deps` (más `httpx-sse`, `sse-starlette`, `pydantic-settings`, `mcp-types`
+si hiciera falta) el cliente stdio funciona.
+
+### Pendiente: transporte HTTP
+
+Un endpoint MCP por HTTP (streamable) dentro del propio servicio evitaría
+instalar el servidor en cada host. No se incluye aquí porque exige el SDK `mcp`
+en la imagen del servicio y gestión de sesiones; el stdio ya cubre a los cuatro
+agentes actuales.

@@ -126,3 +126,9 @@ docker run --rm --network host -v "$PWD":/app -w /app -e PYTHONPATH=/app/service
 ```
 
 10 pruebas cubren telemetría, ámbitos, histórico, `/ask` y tipos de arista.
+
+### Conectar por MCP
+
+`scripts/mcp_server.py` expone la KB como herramientas MCP (stdio, sin
+dependencias). Verificación con datos reales: `scripts/mcp_probe.sh`.
+Detalle de configuración por host: `docs/spec-siguiente-nivel.md` §6.
