@@ -25,7 +25,9 @@ if [[ -f "$ENV_FILE" ]]; then
   for VAR in KB_DSN KB_RUSTFS_ENDPOINT KB_RUSTFS_KEY KB_RUSTFS_SECRET \
              KB_RUSTFS_BUCKET KB_RUSTFS_KEEP_DAYS; do
     if [[ -z "${!VAR:-}" ]]; then
-      VAL="$(grep -E "^$VAR=" "$ENV_FILE" | head -1 | cut -d= -f2-)"
+      # sin "|| true", con set -euo pipefail una variable ausente (p.ej.
+      # KB_RUSTFS_*) aborta el script y el backup no se hace... en silencio.
+      VAL="$(grep -E "^$VAR=" "$ENV_FILE" | head -1 | cut -d= -f2- || true)"
       [[ -n "$VAL" ]] && export "$VAR=$VAL"
     fi
   done

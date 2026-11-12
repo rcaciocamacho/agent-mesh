@@ -5,7 +5,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py store.py migrations.py embeddings.py ./
+# todos los modulos del servicio: una lista fija se olvida al anadir uno
+# nuevo (telemetry, policy, ask, mcp_http) y la imagen arranca rota.
+COPY *.py ./
 
 EXPOSE 8084
 
