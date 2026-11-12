@@ -55,6 +55,7 @@
 | POST | `/graph?node=&hops=` | Vecinos / recorrido del grafo |
 | POST | `/ask` | **Recuperación con citas** (fts+vector+grafo, sin LLM) |
 | GET | `/stats?days=` | **¿Se usa la KB?** lecturas, escrituras, atribución, latencias |
+| POST | `/mcp` | **MCP por HTTP**: las mismas herramientas, sin instalar nada |
 | GET | `/history/{label}/{name}` | **Versiones anteriores** de un nodo |
 | GET | `/nodes?label=&prefix=` | Listado paginado (mantenimiento) |
 
