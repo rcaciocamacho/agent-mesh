@@ -151,6 +151,38 @@ def _fts_stored(conn) -> None:
 class _SkipMigration(Exception):
     """Migración no aplicable en este entorno (se registra como skipped)."""
 
+def _node_history(conn) -> None:
+    """Histórico de versiones por nodo (event-sourcing mínimo).
+
+    Cada upsert que cambia texto o propiedades deja aquí el estado ANTERIOR.
+    Permite responder «¿qué sabíamos el día X?» sin reconstruir nada, que es
+    la misma regla que se aplica a las cifras enviadas a un empleado.
+    Fail-soft: sin privilegios se marca skipped y el servicio sigue vivo
+    (el histórico simplemente no se registra).
+    """
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS node_history("
+            " id bigserial PRIMARY KEY,"
+            " node_id bigint NOT NULL,"
+            " label text NOT NULL,"
+            " name text NOT NULL,"
+            " text text,"
+            " properties jsonb,"
+            " version bigint,"
+            " replaced_at timestamptz NOT NULL DEFAULT now(),"
+            " replaced_by text)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_node_history_node"
+            " ON node_history(node_id, replaced_at DESC)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_node_history_name"
+            " ON node_history(label, name, replaced_at DESC)")
+    except Exception as e:
+        raise _SkipMigration(f"sin privilegios para node_history: {e}") from e
+
+
 MIGRATIONS = [
     {"id": 1, "name": "baseline", "run": _baseline},
     {"id": 2, "name": "pgvector_hnsw", "run": _pgvector},
@@ -158,6 +190,7 @@ MIGRATIONS = [
     {"id": 4, "name": "tokens_audit", "run": _tokens_audit},
     {"id": 5, "name": "optimistic_locking", "run": _optimistic_locking},
     {"id": 6, "name": "fts_stored_tsvector", "run": _fts_stored},
+    {"id": 7, "name": "node_history", "run": _node_history},
 ]
 
 def apply_migrations(pool) -> dict:

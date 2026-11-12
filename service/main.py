@@ -20,6 +20,9 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from store import Store, ConflictError
+from telemetry import timer, audit_read, summarize
+from policy import edge_type_ok, filter_nodes, parse_tokens, ALL_SCOPES
+from ask import ask as ask_query
 
 DB_PATH = os.environ.get("KB_DSN", "postgresql://kb:***@localhost:5432/agentmesh")
 KB_TOKEN = os.environ.get("KB_TOKEN", "")          # legacy: token único ("" = auth off)
@@ -48,32 +51,46 @@ def _redis_pub(msg: str):
         print(f"[kb] ⚠️ redis pub falló: {e}")
 
 # ── auth: token único (legacy) o tokens por agente (F3) ───────────────────
-_AGENTS: dict[str, str] = {}  # token -> agente
+_AGENTS: dict[str, str] = {}                        # token -> agente
+_AGENT_SCOPES: dict[str, frozenset[str]] = {}      # token -> ámbitos
+
+LEGACY_ALLOWED = os.environ.get("KB_ALLOW_LEGACY", "1") == "1"
+
 
 def _load_agents() -> None:
+    """Carga los tokens por agente y sus ámbitos (retrocompatible)."""
     _AGENTS.clear()
-    if KB_TOKENS:
-        try:
-            for agent, token in json.loads(KB_TOKENS).items():
-                _AGENTS[str(token)] = str(agent)
-                _store.register_agent(str(token), str(agent))
-            return
-        except Exception as e:
-            print(f"[kb] ⚠️ KB_TOKENS inválido ({e}); uso KB_TOKEN legacy")
-    if KB_TOKEN:
-        _AGENTS[KB_TOKEN] = "legacy"
+    _AGENT_SCOPES.clear()
+    pairs = parse_tokens(KB_TOKENS, KB_TOKEN if LEGACY_ALLOWED else "")
+    for tok, (agent, scopes) in pairs.items():
+        _AGENTS[tok] = agent
+        _AGENT_SCOPES[tok] = scopes
+        if agent != "legacy":
+            try:
+                _store.register_agent(tok, agent)
+            except Exception as e:
+                print(f"[kb] aviso: no se pudo registrar el agente {agent}: {e}")
+    if not LEGACY_ALLOWED and KB_TOKEN:
+        print("[kb] KB_ALLOW_LEGACY=0: el token único ya no se acepta")
 
-def _check_auth(authorization: str | None) -> str | None:
-    """Devuelve el agente autenticado (o None si auth desactivada)."""
+
+def _auth2(authorization: str | None) -> tuple[str | None, frozenset[str]]:
+    """Devuelve (agente, ámbitos). Sin tokens configurados, auth desactivada."""
     if not _AGENTS:
-        return None
+        return None, ALL_SCOPES
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "token inválido o ausente")
     token = authorization.removeprefix("Bearer ").strip()
     agent = _AGENTS.get(token)
     if agent is None:
         raise HTTPException(401, "token inválido o ausente")
-    return agent
+    return agent, _AGENT_SCOPES.get(token, ALL_SCOPES)
+
+
+def _check_auth(authorization: str | None) -> str | None:
+    """Compatibilidad: solo el agente."""
+    return _auth2(authorization)[0]
+
 
 # ── modelos ────────────────────────────────────────────────────────────────
 class NodeIn(BaseModel):
@@ -154,7 +171,8 @@ def put_node(label: str, name: str, body: NodeIn,
         res = store().upsert_node(body.label or label, body.name or name,
                                   body.text, body.properties,
                                   ttl_seconds=body.ttl_seconds,
-                                  if_match=body.if_match)
+                                  if_match=body.if_match,
+                                  agent=agent)
     except ConflictError as e:
         raise HTTPException(409, str(e))
     _redis_pub(json_change("node", label, name))
@@ -174,6 +192,9 @@ def del_node(label: str, name: str, authorization: str | None = Header(None)):
 @app.put("/e/{etype}")
 def put_edge(etype: str, body: EdgeIn, authorization: str | None = Header(None)):
     agent = _check_auth(authorization)
+    ok, motivo = edge_type_ok(body.type or etype)
+    if not ok:
+        raise HTTPException(422, motivo or "tipo de arista no permitido")
     eid = store().upsert_edge(body.type or etype,
                               body.source, body.target, body.properties)
     _redis_pub(json_change("edge", body.type or etype, f"{body.source}->{body.target}"))
@@ -213,24 +234,95 @@ def del_conversation(session_id: str, authorization: str | None = Header(None)):
 def search(q: str = Query(...), limit: int = Query(10, ge=1, le=100),
            full: int = Query(0, ge=0, le=1),
            authorization: str | None = Header(None)):
-    _check_auth(authorization)
-    return {"query": q, "full": bool(full),
-            "results": store().search(q, limit, full=bool(full))}
+    agent, scopes = _auth2(authorization)
+    with timer() as t:
+        # si el token tiene ámbitos limitados se pide de más y se recorta
+        pool = limit if scopes >= ALL_SCOPES else limit * 4
+        rows = filter_nodes(store().search(q, pool, full=bool(full)), scopes)[:limit]
+    audit_read(store, agent, "read.search", {"q": q, "n": len(rows),
+                                             "full": bool(full)}, t["ms"])
+    return {"query": q, "full": bool(full), "results": rows}
 
 @app.post("/similar")
 def similar(body: dict, limit: int = Query(10, ge=1, le=100),
             authorization: str | None = Header(None)):
-    _check_auth(authorization)
+    agent, scopes = _auth2(authorization)
     text = (body or {}).get("text", "").strip()
     if not text:
         raise HTTPException(422, "campo 'text' requerido")
-    return {"query": text, "results": store().similar(text, limit)}
+    with timer() as t:
+        pool = limit if scopes >= ALL_SCOPES else limit * 4
+        rows = filter_nodes(store().similar(text, pool), scopes)[:limit]
+    audit_read(store, agent, "read.similar", {"q": text, "n": len(rows)}, t["ms"])
+    return {"query": text, "results": rows}
 
 @app.post("/graph")
 def graph(node: int, hops: int = Query(1, ge=1, le=5), limit: int = Query(50, le=200),
           authorization: str | None = Header(None)):
-    _check_auth(authorization)
-    return store().neighbors(node, hops, limit)
+    agent, scopes = _auth2(authorization)
+    with timer() as t:
+        out = store().neighbors(node, hops, limit)
+        if isinstance(out, dict) and out.get("nodes"):
+            out["nodes"] = filter_nodes(out["nodes"], scopes)
+    audit_read(store, agent, "read.graph",
+               {"node": node, "hops": hops,
+                "n": len(out.get("nodes", [])) if isinstance(out, dict) else 0}, t["ms"])
+    return out
+
+@app.get("/nodes")
+def list_nodes(label: str | None = Query(None), prefix: str | None = Query(None),
+               limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0),
+               authorization: str | None = Header(None)):
+    """Listado paginado por label/prefijo (mantenimiento y exploración)."""
+    agent, scopes = _auth2(authorization)
+    with timer() as t:
+        rows = filter_nodes(store().list_nodes(label, prefix, limit, offset), scopes)
+    audit_read(store, agent, "read.search",
+               {"q": f"list:{label or '*'}/{prefix or '*'}", "n": len(rows)}, t["ms"])
+    return {"count": len(rows), "limit": limit, "offset": offset, "results": rows}
+
+
+@app.post("/ask")
+def ask_endpoint(body: dict, limit: int = Query(8, ge=1, le=30),
+                 hops: int = Query(1, ge=0, le=2),
+                 authorization: str | None = Header(None)):
+    """Recuperación con citas (sin LLM): pasajes citables por `node_id`."""
+    agent, scopes = _auth2(authorization)
+    question = str((body or {}).get("question") or (body or {}).get("q") or "").strip()
+    if not question:
+        raise HTTPException(422, "campo 'question' requerido")
+    with timer() as t:
+        out = ask_query(store(), question, limit=limit, hops=hops, scopes=scopes)
+    audit_read(store, agent, "read.ask",
+               {"q": question, "n": len(out.get("passages", []))}, t["ms"])
+    return out
+
+
+@app.get("/stats")
+def stats(days: int = Query(7, ge=1, le=90),
+          authorization: str | None = Header(None)):
+    """¿Se usa la KB? Lecturas, escrituras, atribución, latencias y top queries."""
+    agent, _scopes = _auth2(authorization)
+    rows = store().audit_window(days)
+    out = summarize(rows, days)
+    out["totals"] = store().counts()
+    audit_read(store, agent, "read.stats", {"days": days}, 0)
+    return out
+
+
+@app.get("/history/{label}/{name}")
+def history(label: str, name: str, limit: int = Query(20, ge=1, le=200),
+            authorization: str | None = Header(None)):
+    """Versiones anteriores de un nodo (qué sabíamos antes)."""
+    agent, scopes = _auth2(authorization)
+    with timer() as t:
+        versions = store().history(label, name, limit)
+    versions = [v for v in versions
+                if filter_nodes([{"properties": v.get("properties")}], scopes)]
+    audit_read(store, agent, "read.history",
+               {"label": label, "name": name, "n": len(versions)}, t["ms"])
+    return {"label": label, "name": name, "versions": versions}
+
 
 def json_change(kind: str, label: str, name: str) -> str:
     return json.dumps({"kind": kind, "label": label, "name": name})

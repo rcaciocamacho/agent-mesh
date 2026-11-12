@@ -78,12 +78,23 @@ class Client:
         return self._req("GET", "/schema")
 
     def upsert_node(self, label: str, name: str, text: str = "",
-                    properties: dict | None = None) -> dict:
+                    properties: dict | None = None,
+                    ttl_seconds: int | None = None,
+                    if_match: int | None = None) -> dict:
+        """Crea/actualiza un nodo.
+
+        ttl_seconds → nodo efímero (memoria episódica): caduca solo.
+        if_match    → bloqueo optimista: 409 si la versión cambió.
+        """
         import urllib.parse
         path = f"/n/{urllib.parse.quote(label)}/{urllib.parse.quote(name)}"
-        return self._req("PUT", path, {
-            "label": label, "name": name, "text": text,
-            "properties": properties or {}})
+        body = {"label": label, "name": name, "text": text,
+                "properties": properties or {}}
+        if ttl_seconds:
+            body["ttl_seconds"] = int(ttl_seconds)
+        if if_match is not None:
+            body["if_match"] = int(if_match)
+        return self._req("PUT", path, body)
 
     def delete_node(self, label: str, name: str) -> dict:
         import urllib.parse
@@ -115,3 +126,35 @@ class Client:
 
     def graph(self, node_id: int, hops: int = 1) -> dict:
         return self._req("POST", f"/graph?node={node_id}&hops={hops}")
+
+    # ── recuperación y observabilidad ──────────────────────────────────────
+    def ask(self, question: str, limit: int = 8, hops: int = 1) -> dict:
+        """Pasajes citables para una pregunta (sin LLM; la síntesis es tuya).
+
+        Devuelve {"passages": [{"node_id", "label", "name", "score", "why",
+        "snippet"}]}: cita el `node_id` al responder.
+        """
+        return self._req("POST", f"/ask?limit={limit}&hops={hops}",
+                         {"question": question})
+
+    def stats(self, days: int = 7) -> dict:
+        """¿Se usa la KB? Lecturas, escrituras, atribución y latencias."""
+        return self._req("GET", f"/stats?days={days}")
+
+    def history(self, label: str, name: str, limit: int = 20) -> list[dict]:
+        """Versiones anteriores de un nodo (qué sabíamos antes)."""
+        import urllib.parse
+        path = (f"/history/{urllib.parse.quote(label)}/"
+                f"{urllib.parse.quote(name)}?limit={limit}")
+        return self._req("GET", path).get("versions", [])
+
+    def list_nodes(self, label: str | None = None, prefix: str | None = None,
+                   limit: int = 100, offset: int = 0) -> list[dict]:
+        """Listado paginado (mantenimiento, auditoría de contenido)."""
+        import urllib.parse
+        qs = [f"limit={limit}", f"offset={offset}"]
+        if label:
+            qs.append("label=" + urllib.parse.quote(label))
+        if prefix:
+            qs.append("prefix=" + urllib.parse.quote(prefix))
+        return self._req("GET", "/nodes?" + "&".join(qs)).get("results", [])

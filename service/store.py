@@ -17,6 +17,7 @@ Config: KB_DSN (postgres://...) — ver .env.example.
 
 from __future__ import annotations
 
+import os
 import re
 
 import json
@@ -30,6 +31,9 @@ from embeddings import embed, cosine
 from migrations import apply_migrations, pgvector_active
 
 _FTS_SOURCE = ("coalesce(label,'')||' '||coalesce(name,'')||' '||coalesce(text,'')")
+
+STORE_JSONB = os.environ.get("KB_STORE_JSONB", "1") == "1"
+
 
 def _fts_expr() -> str:
     return f"to_tsvector('spanish', {_FTS_SOURCE})"
@@ -66,7 +70,7 @@ class Store:
     # ── nodos ──────────────────────────────────────────────────────────────
     def upsert_node(self, label: str, name: str, text: str = "",
                     properties: dict | None = None, ttl_seconds: int | None = None,
-                    if_match: int | None = None) -> dict:
+                    if_match: int | None = None, agent: str | None = None) -> dict:
         """Upsert nodo. ttl_seconds>0 → expires_at = now()+ttl (nodo efímero).
 
         if_match: optimistic locking — si la versión actual no coincide,
@@ -75,6 +79,10 @@ class Store:
         """
         props = json.dumps(properties or {}, ensure_ascii=False)
         emb = json.dumps(embed(f"{label} {name} {text}"))
+        # pgvector guarda el vector en su columna; el jsonb duplicaba los 1.453
+        # embeddings sin que nadie lo leyera (solo lo usa el fallback sin pgvector).
+        store_jsonb = (not self.pgvector) or STORE_JSONB
+        emb_jsonb = emb if store_jsonb else None
         vec_cols = ", embedding_vec" if self.pgvector else ""
         vec_vals = ", %s::vector" if self.pgvector else ""
         vec_set = (", embedding_vec=EXCLUDED.embedding_vec"
@@ -90,7 +98,8 @@ class Store:
                 elif row["version"] != if_match:
                     raise ConflictError(
                         f"versión {if_match} obsoleta (actual {row['version']})")
-            params = [label, name, text, props, emb]
+            self._record_history(cur, label, name, text, props, agent)
+            params = [label, name, text, props, emb_jsonb]
             if self.pgvector:
                 params.append(emb)
             if ttl_seconds:
@@ -135,6 +144,37 @@ class Store:
             return cur.rowcount > 0
 
     # ── edges ──────────────────────────────────────────────────────────────
+    def _record_history(self, cur, label: str, name: str, text: str,
+                        props: str, agent: str | None) -> None:
+        """Guarda el estado anterior del nodo si el contenido cambia.
+
+        Sin esto, un upsert borraba el pasado: no se podía responder «¿qué
+        sabíamos el 5 de noviembre?». Solo registra cuando hay cambio real,
+        para que el histórico no se llene de ruido en reescrituras idénticas.
+        """
+        try:
+            cur.execute(
+                "INSERT INTO node_history(node_id, label, name, text, properties,"
+                " version, replaced_at, replaced_by)"
+                " SELECT id, label, name, text, properties, version, now(), %s"
+                " FROM nodes WHERE label=%s AND name=%s"
+                "   AND (text IS DISTINCT FROM %s"
+                "        OR properties IS DISTINCT FROM %s::jsonb)",
+                (agent or "anonymous", label, name, text, props))
+        except Exception as e:
+            # el histórico no puede impedir la escritura (p. ej. si la
+            # migración 007 aún no está aplicada en un nodo antiguo)
+            print(f"[kb] aviso: histórico no registrado ({e})")
+
+    def history(self, label: str, name: str, limit: int = 20) -> list[dict]:
+        """Versiones anteriores de un nodo, de la más reciente a la más vieja."""
+        with self._c() as cur:
+            cur.execute(
+                "SELECT version, text, properties, replaced_at, replaced_by"
+                " FROM node_history WHERE label=%s AND name=%s"
+                " ORDER BY replaced_at DESC LIMIT %s", (label, name, limit))
+            return [dict(r) for r in cur.fetchall()]
+
     def upsert_edge(self, etype: str, source: int, target: int,
                     properties: dict | None = None) -> int:
         props = json.dumps(properties or {}, ensure_ascii=False)
@@ -298,6 +338,39 @@ class Store:
         return {"node": node_id, "neighbors": [
             {"id": r["id"], "label": r["label"], "name": r["name"],
              "relations": list(r["rtypes"])} for r in rows]}
+
+    def list_nodes(self, label: str | None = None, prefix: str | None = None,
+                   limit: int = 100, offset: int = 0) -> list[dict]:
+        """Listado paginado (mantenimiento y exploración por parte de agentes).
+
+        Sin esto, consolidar o re-embear exigía acceso directo a la BD: cada
+        script de mantenimiento acababa abriendo un túnel al PostgreSQL de
+        TrueNAS en vez de usar la API.
+        """
+        where, params = [], []
+        if label:
+            where.append("label = %s")
+            params.append(label)
+        if prefix:
+            where.append("name LIKE %s")
+            params.append(prefix + "%")
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        params.extend([limit, offset])
+        with self._c() as cur:
+            cur.execute(
+                "SELECT id, label, name, text, properties, version, updated_at,"
+                " expires_at, length(text) AS text_len FROM nodes"
+                + clause + " ORDER BY updated_at DESC LIMIT %s OFFSET %s", params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def audit_window(self, days: int = 7, limit: int = 20000) -> list[dict]:
+        """Filas de audit_log de la ventana, para /stats y la calibración."""
+        with self._c() as cur:
+            cur.execute(
+                "SELECT agent, action, detail, created_at FROM audit_log"
+                " WHERE created_at > now() - make_interval(days => %s)"
+                " ORDER BY created_at DESC LIMIT %s", (days, limit))
+            return [dict(r) for r in cur.fetchall()]
 
     def schema(self) -> dict:
         with self._c() as cur:

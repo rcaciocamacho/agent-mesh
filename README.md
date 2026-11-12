@@ -53,6 +53,10 @@
 | PUT | `/e/{type}` | Upsert edge `{source, target, properties}` |
 | GET | `/search?q=` | Búsqueda full-text |
 | POST | `/graph?node=&hops=` | Vecinos / recorrido del grafo |
+| POST | `/ask` | **Recuperación con citas** (fts+vector+grafo, sin LLM) |
+| GET | `/stats?days=` | **¿Se usa la KB?** lecturas, escrituras, atribución, latencias |
+| GET | `/history/{label}/{name}` | **Versiones anteriores** de un nodo |
+| GET | `/nodes?label=&prefix=` | Listado paginado (mantenimiento) |
 
 Auth: `Authorization: Bearer $KB_TOKEN` (si está configurado).
 
@@ -80,3 +84,45 @@ Publicado en [raicesbinarias.es](https://raicesbinarias.es/).
 ## 📄 Licencia
 MIT — uso personal homelab.
 
+## 🔭 Capacidades nuevas (rama `feat/siguiente-nivel`)
+
+- **Telemetría de lecturas**: cada `/search`, `/ask`, `/graph`, `/similar` deja
+  rastro en `audit_log` (`read.*`) con agente, consulta, nº de resultados y
+  latencia. Sin esto no se podía afirmar que la KB se usara.
+- **`/ask` con citas**: fusión RRF de FTS + vector + vecinos a 1 salto.
+  **No llama a ningún modelo**: devuelve pasajes con `node_id` para que el
+  agente que pregunta cite la fuente.
+- **Histórico por nodo** (migración 007, `node_history`): cada cambio guarda el
+  estado anterior. Responde «¿qué sabíamos el día X?».
+- **Ámbitos por token** (`KB_TOKENS` con `scopes`): un nodo puede declarar
+  `properties.sensitivity` (`public|interno|secreto`) y un token limitado no lo
+  ve. El grafo es el mapa de la red; esto lo deja de regalar entero.
+- **Catálogo de tipos de arista** (`KB_STRICT_EDGES=1` para rechazar los no
+  catalogados).
+- **Embeddings conmutables** (`KB_EMBEDDER=hash|ollama`): pasar a un modelo
+  real en la LAN no toca a los clientes. `scripts/reembed.py` recalcula y
+  compara antes/después.
+- **Servidor MCP** (`scripts/mcp_server.py`): la KB como herramientas MCP para
+  cualquier agente.
+- **`scripts/tidy_episodic.py`**: consolida duplicados de memoria episódica y
+  les pone caducidad (dry-run por defecto).
+
+### Variables de entorno nuevas
+
+| Variable | Por defecto | Para qué |
+|---|---|---|
+| `KB_ALLOW_LEGACY` | `1` | `0` retira el token único compartido |
+| `KB_STRICT_EDGES` | `0` | `1` rechaza tipos de arista fuera del catálogo |
+| `KB_EMBEDDER` | `hash` | `ollama` para embeddings reales en la LAN |
+| `KB_EMBED_URL` / `KB_EMBED_MODEL` | `http://127.0.0.1:11434` / `bge-m3` | endpoint y modelo |
+| `KB_STORE_JSONB` | `1` | `0` deja de duplicar el embedding en jsonb con pgvector |
+
+### Pruebas
+
+```bash
+docker compose --profile dev up -d postgres          # PostgreSQL desechable
+docker run --rm --network host -v "$PWD":/app -w /app -e PYTHONPATH=/app/service \
+  python:3.12-slim sh -c "pip -q install fastapi httpx pytest 'psycopg[binary]' psycopg-pool redis && python -m pytest tests -q"
+```
+
+10 pruebas cubren telemetría, ámbitos, histórico, `/ask` y tipos de arista.
