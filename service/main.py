@@ -324,6 +324,12 @@ def history(label: str, name: str, limit: int = Query(20, ge=1, le=200),
     return {"label": label, "name": name, "versions": versions}
 
 
+# ── transporte MCP por HTTP (mismos herramientas que el stdio) ─────────────
+from mcp_http import build_router  # noqa: E402
+
+app.include_router(build_router(store, _auth2))
+
+
 def json_change(kind: str, label: str, name: str) -> str:
     return json.dumps({"kind": kind, "label": label, "name": name})
 

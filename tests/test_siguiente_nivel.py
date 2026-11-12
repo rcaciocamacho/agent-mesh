@@ -112,3 +112,44 @@ def test_nivel_por_defecto_es_interno():
     assert node_level({}) == "interno"
     assert node_level({"properties": {"sensitivity": "SECRETO"}}) == "secreto"
     assert node_level({"properties": {"sensitivity": "loquesea"}}) == "interno"
+
+
+# ── MCP por HTTP ──────────────────────────────────────────────────────────
+def test_mcp_http_initialize(client, full):
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    headers=full)
+    assert r.status_code == 200, r.text
+    assert r.headers.get("Mcp-Session-Id")
+    assert r.json()["result"]["serverInfo"]["name"] == "agent-mesh-http"
+
+
+def test_mcp_http_tools_list(client, full):
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                    headers=full)
+    names = {t["name"] for t in r.json()["result"]["tools"]}
+    assert {"kb_search", "kb_ask", "kb_stats", "kb_list"} <= names
+
+
+def test_mcp_http_call_queda_auditada(client, full):
+    import json as _json
+    put(client, full, "Memoria", name("mcp"), "contenido consultado por mcp")
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                  "params": {"name": "kb_search",
+                                             "arguments": {"q": "contenido consultado",
+                                                           "limit": 2}}},
+                    headers=full)
+    payload = _json.loads(r.json()["result"]["content"][0]["text"])
+    assert payload["results"]
+    st = client.get("/stats", params={"days": 1}, headers=full).json()
+    assert st["reads_by_action"].get("read.search", 0) >= 1
+
+
+def test_mcp_http_notificacion_202(client, full):
+    r = client.post("/mcp", json={"jsonrpc": "2.0",
+                                  "method": "notifications/initialized"}, headers=full)
+    assert r.status_code == 202
+
+
+def test_mcp_http_sin_token_401(client):
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert r.status_code == 401

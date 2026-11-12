@@ -133,3 +133,22 @@ Un endpoint MCP por HTTP (streamable) dentro del propio servicio evitaría
 instalar el servidor en cada host. No se incluye aquí porque exige el SDK `mcp`
 en la imagen del servicio y gestión de sesiones; el stdio ya cubre a los cuatro
 agentes actuales.
+
+## 7. Transporte MCP por HTTP (`POST /mcp`)
+
+Implementado en `service/mcp_http.py` y montado en la app: **el mismo objeto de
+herramientas que el stdio, sin instalar nada en cada host**.
+
+- `POST /mcp` con JSON-RPC 2.0 (initialize, tools/list, tools/call, ping).
+- `initialize` devuelve `Mcp-Session-Id`; las notificaciones responden **202**.
+- Respuestas `application/json` (subconjunto streamable sin canal SSE: aquí no
+  hay mensajes iniciados por el servidor, las herramientas son pregunta-respuesta).
+- `GET /mcp` → **405** con `Allow: POST` (no hay stream que ofrecer).
+- Auth: el mismo `Authorization: Bearer <token>` de siempre, con sus ámbitos.
+- **Toda llamada MCP se audita** (`read.search`, `read.ask`, …, `mcp.kb_upsert`):
+  si no, `/stats` mentiría justo con el tráfico nuevo.
+
+Verificado con el **SDK oficial** (`mcp` 2.x, `streamable_http_client`):
+initialize → `agent-mesh-http 1.0.0`, 6 herramientas, `kb_upsert` real,
+`kb_stats` con lecturas registradas y `kb_ask` devolviendo pasajes. 5 pruebas
+pytest adicionales cubren initialize, tools/list, llamada auditada, 202 y 401.
