@@ -71,6 +71,7 @@ def main() -> int:
 
     # 3) matching exhaustivo (si hay DSN) o por búsquedas (fallback cliente puro)
     leaves = []   # (id, name, text)
+    ya = set()    # aristas RELACIONADO_CON ya presentes (solo con DSN)
     if args.dsn:
         import psycopg
         from psycopg.rows import dict_row
@@ -78,8 +79,13 @@ def main() -> int:
         cur = conn.cursor(row_factory=dict_row)
         cur.execute("SELECT id,label,name,text FROM nodes")
         leaves = [(r["id"], r["name"], r["text"] or "") for r in cur.fetchall()]
-        conn.close()
-        print(f"  matching exhaustivo sobre {len(leaves)} nodos (DSN)")
+        # aristas ya existentes: reescribirlas era el 99% del tiempo de enrich
+        # (cientos de PUT idempotentes que no cambian nada).
+        cur.execute("SELECT source,target FROM edges WHERE type = %s",
+                    ("RELACIONADO_CON",))
+        ya = {(r["source"], r["target"]) for r in cur.fetchall()}
+        print(f"  matching exhaustivo sobre {len(leaves)} nodos (DSN) · "
+              f"{len(ya)} aristas RELACIONADO_CON ya existentes")
     else:
         for name in ["skill", "memoria", "preferencia", "servicio", "infra", "entidad", "concepto"]:
             try:
@@ -97,6 +103,8 @@ def main() -> int:
             if hub not in hub_ids:
                 continue
             if any(kw in hay for kw in kw_group):
+                if (node_id, hub_ids[hub]) in ya:
+                    continue          # ya existe: no se reescribe
                 try:
                     kb.upsert_edge("RELACIONADO_CON", node_id, hub_ids[hub])
                     edges_added += 1

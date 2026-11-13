@@ -33,6 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 ENRICH = REPO / "scripts" / "enrich.py"
 STATE_FILE = Path.home() / ".local" / "state" / "agentmesh-enrich-state.json"
 MIN_INTERVAL_S = 10   # debounce: no correr enrich más de una vez cada 10s
+SAFETY_DRAIN_S = 60   # red de seguridad: drena la lista aunque no llegue ningún evento
 
 def load_env() -> None:
     """inyecta KB_* desde el .env del repo si no están en el entorno."""
@@ -44,6 +45,20 @@ def load_env() -> None:
         if line.startswith("KB_") and "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
             os.environ.setdefault(k.strip(), v.strip())
+
+def norm_ts(v) -> int:
+    """Normaliza el timestamp a milisegundos.
+
+    El publicador oficial (pub_seeded.py) manda ms, pero otro agente puede
+    mandar segundos; con unidades mezcladas un evento en segundos queda por
+    debajo del ultimo procesado y se descarta EN SILENCIO.
+    """
+    try:
+        ts = int(v)
+    except Exception:
+        return 0
+    return ts * 1000 if 0 < ts < 10_000_000_000 else ts
+
 
 def last_ts() -> int:
     try:
@@ -63,10 +78,13 @@ def run_enrich(on: int) -> bool:
         "KB_DSN": os.environ.get("KB_DSN", ""),
     })
     try:
+        cmd = [sys.executable, str(ENRICH), "--base", env["KB_BASE"]]
+        if env.get("KB_DSN"):
+            # matching exhaustivo por SQL: una consulta en vez de 7 búsquedas
+            # HTTP con 200 nodos y texto completo cada una.
+            cmd += ["--dsn", env["KB_DSN"]]
         cp = subprocess.run(
-            [sys.executable, str(ENRICH),
-             "--base", env["KB_BASE"]],
-            env=env, capture_output=True, text=True, timeout=240,
+            cmd, env=env, capture_output=True, text=True, timeout=600,
         )
         ok = cp.returncode == 0
         tail = (cp.stdout or "").strip().splitlines()
@@ -78,13 +96,13 @@ def run_enrich(on: int) -> bool:
         save_ts(on)
         return ok
     except subprocess.TimeoutExpired:
-        print(f"[enrich] TIMEOUT ejecutando enrich para ts={on}")
+        print(f"[enrich] TIMEOUT (600s) ejecutando enrich para ts={on}")
         return False
 
 def process_payload(payload: str) -> bool:
     try:
         ev = json.loads(payload)
-        ts = int(ev.get("ts", 0))
+        ts = norm_ts(ev.get("ts", 0))
         agent = ev.get("agent", "?")
     except Exception:
         return False
@@ -109,8 +127,8 @@ def drain_list(r) -> bool:
                 parsed.append(json.loads(it))
             except Exception:
                 continue
-        parsed.sort(key=lambda e: e.get("ts", 0))
-        newest = max((e.get("ts", 0) for e in parsed), default=0)
+        parsed.sort(key=lambda e: norm_ts(e.get("ts", 0)))
+        newest = max((norm_ts(e.get("ts", 0)) for e in parsed), default=0)
         if newest > last_ts():
             run_enrich(newest)             # uno basta: enrich es idempotente
             ran = True
@@ -144,25 +162,54 @@ def main() -> int:
         print(f"[enrich] --once terminado (disparado={did})")
         return 0
 
+    # El cliente de pub/sub necesita lecturas BLOQUEANTES: con socket_timeout
+    # fijado, redis-py lanza TimeoutError cada vez que pasa ese tiempo sin
+    # mensajes y el bucle se re-suscribía cada 10 s (perdiendo eventos en cada
+    # hueco y ensuciando el journal). Va con su propia conexión, sin timeout.
+    r_pub = redis.Redis.from_url(os.environ.get("KB_REDIS_URL", DEFAULT_REDIS),
+                                 decode_responses=True,
+                                 socket_connect_timeout=10, socket_timeout=None,
+                                 health_check_interval=30)
+
     print(f"[enrich] demonio a la escucha en '{CHANNEL}' ...")
+    backoff = 1
     while True:
+        pubsub = r_pub.pubsub(ignore_subscribe_messages=True)
         try:
-            pubsub = r.pubsub()
             pubsub.subscribe(CHANNEL)
-            for msg in pubsub.listen():
-                if msg.get("type") != "message":
-                    continue
-                process_payload(msg.get("data", ""))
-                drain_list(r)              # limpiar acumulados pendientes
-        except redis.exceptions.TimeoutError:
-            # un timeout puntual (p.ej. tras un enrich largo) NO debe matar el
-            # demonio: se re-suscribe y se sigue escuchando.
-            print("[enrich] ⚠️ timeout puntual en pubsub — re-suscribiendo")
+        except Exception as e:
+            print(f"[enrich] ⚠️ no se pudo suscribir ({e}); reintento en {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+        print("[enrich] suscrito (get_message en bucle; drenaje de seguridad cada "
+              f"{SAFETY_DRAIN_S}s)")
+        backoff = 1
+        ultimo_drenaje = time.time()
+        try:
+            while True:
+                # None = no hay mensaje: es lo NORMAL, no un error.
+                msg = pubsub.get_message(timeout=5)
+                if msg and msg.get("type") == "message":
+                    process_payload(msg.get("data", ""))
+                    drain_list(r)          # limpiar acumulados pendientes
+                if time.time() - ultimo_drenaje >= SAFETY_DRAIN_S:
+                    # red de seguridad: si se perdió un evento, la lista durable
+                    # lo recupera (pub_seeded deja el mensaje ahí).
+                    drain_list(r)
+                    ultimo_drenaje = time.time()
         except KeyboardInterrupt:
             print("[enrich] saliendo (Ctrl+C)")
             return 0
         except Exception as e:
-            print(f"[enrich] ⚠️ error en bucle ({e}) — re-suscribiendo")
+            print(f"[enrich] ⚠️ error en bucle ({e}) — re-suscribiendo en {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        finally:
+            try:
+                pubsub.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     raise SystemExit(main())
