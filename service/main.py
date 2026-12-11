@@ -16,7 +16,10 @@ import json
 import os
 from contextlib import asynccontextmanager
 
+from pathlib import Path
+
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from store import Store, ConflictError
@@ -162,6 +165,32 @@ def health():
 def schema(authorization: str | None = Header(None)):
     _check_auth(authorization)
     return store().schema()
+
+@app.get("/tools")
+def tools(authorization: str | None = Header(None)):
+    """Qué herramientas ofrece el mesh. Hoy: devkit, el estado del día a día."""
+    _check_auth(authorization)
+    return {
+        "herramientas": [
+            {
+                "nombre": "devkit",
+                "descripcion": "estado, gates, revisión de diff, E2E y pre-push por proyecto",
+                "ruta": "/tools/devkit.py",
+                "uso": "curl -fsSL -H 'Authorization: Bearer <token>' <mesh>/tools/devkit.py -o ~/bin/devkit && chmod +x ~/bin/devkit",
+            }
+        ]
+    }
+
+
+@app.get("/tools/devkit.py")
+def devkit_py(authorization: str | None = Header(None)):
+    """El script tal cual: un agente lo descarga y lo ejecuta sin instalar nada más."""
+    _check_auth(authorization)
+    fuente = Path(__file__).with_name("devkit.py")
+    if not fuente.exists():
+        raise HTTPException(status_code=503, detail="devkit no está en la imagen")
+    return PlainTextResponse(fuente.read_text(encoding="utf-8"), media_type="text/plain")
+
 
 @app.put("/n/{label}/{name}")
 def put_node(label: str, name: str, body: NodeIn,
