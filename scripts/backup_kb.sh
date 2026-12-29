@@ -83,6 +83,9 @@ sync_rustfs() {
 import boto3, urllib3, os, sys, glob
 from datetime import datetime, timezone, timedelta
 from botocore.config import Config
+from boto3.s3.transfer import TransferConfig
+# RustFS devuelve 503 (ServiceUnavailable) con partes multipart concurrentes: de una en una
+TC = TransferConfig(multipart_threshold=8*1024*1024, multipart_chunksize=8*1024*1024, max_concurrency=1)
 urllib3.disable_warnings()
 backup_dir, endpoint, key, secret, bucket, keep_days = sys.argv[1:7]
 s3 = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id=key,
@@ -108,7 +111,7 @@ for f in sorted(glob.glob(os.path.join(backup_dir, "agentmesh-*.sql.gz"))):
     if existentes.get(key_name) == size:
         print(f"skip {key_name} (ya en bucket)")
         continue
-    s3.upload_file(f, bucket, key_name)
+    s3.upload_file(f, bucket, key_name, Config=TC)
     print(f"uploaded {key_name} ({size} bytes)")
     subidos += 1
 
