@@ -183,6 +183,75 @@ def _node_history(conn) -> None:
         raise _SkipMigration(f"sin privilegios para node_history: {e}") from e
 
 
+def _documents_chunks(conn) -> None:
+    """Documentos completos: tabla propia + fragmentos con FTS y vector 768.
+
+    Por qué NO van al grafo: un PDF de 200 páginas son ~150-1.000 fragmentos;
+    meterlos como nodos contaminaría /stats, el enricher y el consolidador.
+    Aquí viven en tablas propias con su propio FTS español y su propio vector
+    (768 = nomic-embed-text), sin tocar nodes.embedding_vec (192).
+    Fail-soft: sin privilegios de creación se marca skipped y /doc* responde 503.
+    """
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS documents(
+              id          bigserial PRIMARY KEY,
+              slug        text NOT NULL UNIQUE,
+              title       text NOT NULL,
+              kind        text NOT NULL,
+              source      text,
+              sha256      char(64) NOT NULL,
+              content_sha char(64),
+              size_bytes  bigint,
+              pages       int,
+              version     int NOT NULL DEFAULT 1,
+              prev_sha256 char(64),
+              tags        text[] NOT NULL DEFAULT '{}',
+              scopes      text[] NOT NULL DEFAULT '{*}',
+              properties  jsonb NOT NULL DEFAULT '{}'::jsonb,
+              created_by  text,
+              created_at  timestamptz NOT NULL DEFAULT now(),
+              updated_at  timestamptz NOT NULL DEFAULT now()
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS document_chunks(
+              id          bigserial PRIMARY KEY,
+              document_id bigint NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+              seq         int NOT NULL,
+              page_from   int,
+              page_to     int,
+              section     text,
+              text        text NOT NULL,
+              chars       int,
+              embedding   jsonb,
+              tsv         tsvector GENERATED ALWAYS AS (
+                            to_tsvector('spanish'::regconfig,
+                              coalesce(section,'')||' '||coalesce(text,''))) STORED,
+              UNIQUE(document_id, seq)
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunks_doc"
+                     " ON document_chunks(document_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunks_tsv"
+                     " ON document_chunks USING GIN (tsv)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_tags"
+                     " ON documents USING GIN (tags)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_sha"
+                     " ON documents(sha256)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_content_sha"
+                     " ON documents(content_sha)")
+        # vector(768) solo si pgvector ya está instalada (la crea la 002). Sin
+        # ella queda el coseno en Python sobre embedding jsonb.
+        if conn.execute("SELECT 1 FROM pg_extension WHERE extname='vector'").fetchone():
+            conn.execute("ALTER TABLE document_chunks"
+                         " ADD COLUMN IF NOT EXISTS embedding_vec vector(768)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunks_emb"
+                         " ON document_chunks USING hnsw (embedding_vec vector_cosine_ops)")
+    except Exception as e:
+        raise _SkipMigration(f"sin privilegios para documents/document_chunks: {e}") from e
+
+
 MIGRATIONS = [
     {"id": 1, "name": "baseline", "run": _baseline},
     {"id": 2, "name": "pgvector_hnsw", "run": _pgvector},
@@ -191,6 +260,7 @@ MIGRATIONS = [
     {"id": 5, "name": "optimistic_locking", "run": _optimistic_locking},
     {"id": 6, "name": "fts_stored_tsvector", "run": _fts_stored},
     {"id": 7, "name": "node_history", "run": _node_history},
+    {"id": 8, "name": "documents_chunks", "run": _documents_chunks},
 ]
 
 def apply_migrations(pool) -> dict:

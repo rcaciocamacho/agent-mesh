@@ -14,18 +14,20 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from store import Store, ConflictError
 from telemetry import timer, audit_read, summarize
 from policy import edge_type_ok, filter_nodes, parse_tokens, ALL_SCOPES
 from ask import ask as ask_query
+from documents import doc_ask as doc_ask_query, doc_search as doc_search_query
 
 DB_PATH = os.environ.get("KB_DSN", "postgresql://kb:***@localhost:5432/agentmesh")
 KB_TOKEN = os.environ.get("KB_TOKEN", "")          # legacy: token único ("" = auth off)
@@ -114,6 +116,30 @@ class ConversationIn(BaseModel):
     resumen: str
     lang: str = "es"
     meta: dict | None = None
+
+
+class DocChunkIn(BaseModel):
+    seq: int
+    page_from: int | None = None
+    page_to: int | None = None
+    section: str | None = None
+    text: str
+    embedding: list[float] | None = None
+
+
+class DocumentIn(BaseModel):
+    slug: str | None = None
+    title: str
+    kind: str = "txt"
+    sha256: str
+    content_sha: str | None = None
+    source: str | None = None
+    size_bytes: int | None = None
+    pages: int | None = None
+    tags: list[str] = Field(default_factory=list)
+    scopes: list[str] = Field(default_factory=lambda: ["*"])
+    properties: dict | None = None
+    chunks: list[DocChunkIn] = Field(default_factory=list)
 
 # ── barrendero TTL (F2) ────────────────────────────────────────────────────
 async def _ttl_sweeper():
@@ -351,6 +377,179 @@ def history(label: str, name: str, limit: int = Query(20, ge=1, le=200),
     audit_read(store, agent, "read.history",
                {"label": label, "name": name, "n": len(versions)}, t["ms"])
     return {"label": label, "name": name, "versions": versions}
+
+
+# ── documentos completos (migración 008) ───────────────────────────────────
+def _docs_store() -> Store:
+    st = store()
+    if not st.docs:
+        raise HTTPException(503, "documentos no disponibles (migración 008 no aplicada)")
+    return st
+
+
+def _slugify(s: str) -> str:
+    s = (s or "").strip().lower()
+    s = re.sub(r"\.[a-z0-9]{1,8}$", "", s)
+    s = re.sub(r"[^a-z0-9áéíóúüñ]+", "-", s)
+    s = s.strip("-")
+    return s[:120] or "documento"
+
+
+def _mirror_document(st: Store, doc: dict, version: int, chunks: list[dict],
+                     agent: str | None) -> int:
+    """Nodo espejo Documento/<slug>: el documento queda descubrible por
+    kb_search/kb_ask y enlazable; los fragmentos NO se copian al grafo."""
+    secs: list[str] = []
+    for c in chunks:
+        s = (c.get("section") or "").strip()
+        if s and s not in secs:
+            secs.append(s)
+    text = (f"{doc['title']} — documento {doc['kind']}"
+            f" ({doc.get('pages') or '?'} págs, {len(chunks)} fragmentos, v{version})\n"
+            + "\n".join(secs[:80]))
+    props = dict(doc.get("properties") or {})
+    props.update({"sha256": doc["sha256"], "version": version, "kind": doc["kind"],
+                  "pages": doc.get("pages"), "chunks": len(chunks),
+                  "tags": doc.get("tags") or [], "source": doc.get("source")})
+    node = st.upsert_node("Documento", doc["slug"], text=text[:28000],
+                          properties=props, agent=agent)
+    for rel in (props.get("relacionado_con") or []):
+        try:
+            st.upsert_edge("RELACIONADO_CON", node["id"], int(rel))
+        except Exception:
+            pass
+    return node["id"]
+
+
+@app.post("/documents")
+def post_document(body: DocumentIn, authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    st = _docs_store()
+    if not re.fullmatch(r"[0-9a-f]{64}", body.sha256 or ""):
+        raise HTTPException(422, "sha256 debe ser hex de 64 caracteres")
+    if body.content_sha is not None and not re.fullmatch(r"[0-9a-f]{64}", body.content_sha):
+        raise HTTPException(422, "content_sha debe ser hex de 64 caracteres")
+    if not body.chunks:
+        raise HTTPException(422, "chunks requerido (al menos 1)")
+    if len(body.chunks) > 3000:
+        raise HTTPException(422, "demasiados fragmentos (máximo 3000)")
+    seqs = [c.seq for c in body.chunks]
+    if len(set(seqs)) != len(seqs):
+        raise HTTPException(422, "seq duplicado")
+    for c in body.chunks:
+        if not (c.text or "").strip():
+            raise HTTPException(422, f"fragmento {c.seq} vacío")
+        if c.embedding is not None and len(c.embedding) != 768:
+            raise HTTPException(422, f"fragmento {c.seq}: se esperaban 768 dimensiones")
+    slug = _slugify(body.slug or body.title)
+    doc = {"slug": slug, "title": body.title, "kind": body.kind,
+           "source": body.source, "sha256": body.sha256,
+           "content_sha": body.content_sha,
+           "size_bytes": body.size_bytes, "pages": body.pages,
+           "tags": body.tags, "scopes": body.scopes,
+           "properties": body.properties or {}}
+    chunks = [c.model_dump() for c in body.chunks]
+    res = st.upsert_document(doc, chunks, agent)
+    if not res.get("unchanged"):
+        res["node_id"] = _mirror_document(st, doc, res["version"], chunks, agent)
+    _audit(agent, "doc.upsert", {"slug": slug, "version": res["version"],
+                                 "chunks": res["chunks"], "existed": res["existed"],
+                                 "unchanged": res.get("unchanged"),
+                                 "duplicate_of": res.get("duplicate_of")})
+    return res
+
+
+@app.get("/documents/lookup")
+def lookup_document(sha: str | None = Query(None), content_sha: str | None = Query(None),
+                    authorization: str | None = Header(None)):
+    """¿Ya está ingerido este fichero (sha256) o este texto (content_sha)?
+    Se consulta ANTES de extraer para no duplicar ni gastar trabajo."""
+    agent, _scopes = _auth2(authorization)
+    found = _docs_store().find_document_by(sha=sha, content_sha=content_sha)
+    _audit(agent, "doc.lookup", {"sha": (sha or "")[:12],
+                                 "content_sha": (content_sha or "")[:12],
+                                 "found": bool(found)})
+    if not found:
+        return {"found": False}
+    return {"found": True, **found}
+
+
+@app.get("/documents")
+def get_documents(tag: str | None = Query(None), q: str | None = Query(None),
+                  limit: int = Query(100, ge=1, le=500),
+                  offset: int = Query(0, ge=0),
+                  authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    rows = _docs_store().list_documents(tag, q, limit, offset)
+    _audit(agent, "doc.list", {"tag": tag, "q": q, "n": len(rows)})
+    return {"count": len(rows), "limit": limit, "offset": offset, "results": rows}
+
+
+@app.get("/documents/{slug}")
+def get_document(slug: str, authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    out = _docs_store().get_document(slug)
+    if out is None:
+        raise HTTPException(404, "documento no encontrado")
+    _audit(agent, "doc.read", {"slug": slug, "kind": "meta"})
+    return out
+
+
+@app.get("/documents/{slug}/read")
+def read_document(slug: str, chunk: int | None = Query(None),
+                  offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=200),
+                  authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    out = _docs_store().doc_read(slug, chunk, offset, limit)
+    if out is None:
+        raise HTTPException(404, "documento o fragmento no encontrado")
+    _audit(agent, "doc.read", {"slug": slug, "chunk": chunk})
+    return out
+
+
+@app.delete("/documents/{slug}")
+def delete_document(slug: str, authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    st = _docs_store()
+    ok = st.delete_document(slug)
+    if ok:
+        st.delete_node("Documento", slug)
+        _audit(agent, "doc.delete", {"slug": slug})
+    return {"deleted": ok, "slug": slug}
+
+
+@app.post("/doc/search")
+def doc_search_endpoint(body: dict, limit: int = Query(8, ge=1, le=50),
+                        authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    st = _docs_store()
+    q = str(body.get("q") or body.get("question") or "").strip()
+    if not q:
+        raise HTTPException(422, "campo 'q' requerido")
+    with timer() as t:
+        out = doc_search_query(st, q, limit=limit, doc=body.get("doc"),
+                               tags=body.get("tags"))
+    audit_read(store(), agent, "doc.search",
+               {"q": q, "n": len(out.get("results", [])), "doc": body.get("doc")},
+               t["ms"])
+    return out
+
+
+@app.post("/doc/ask")
+def doc_ask_endpoint(body: dict, limit: int = Query(8, ge=1, le=30),
+                     authorization: str | None = Header(None)):
+    agent, _scopes = _auth2(authorization)
+    st = _docs_store()
+    question = str(body.get("question") or body.get("q") or "").strip()
+    if not question:
+        raise HTTPException(422, "campo 'question' requerido")
+    with timer() as t:
+        out = doc_ask_query(st, question, limit=limit, doc=body.get("doc"),
+                            tags=body.get("tags"))
+    audit_read(store(), agent, "doc.ask",
+               {"q": question, "n": len(out.get("passages", [])),
+                "doc": body.get("doc")}, t["ms"])
+    return out
 
 
 # ── transporte MCP por HTTP (mismos herramientas que el stdio) ─────────────

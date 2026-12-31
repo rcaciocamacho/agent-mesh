@@ -158,3 +158,82 @@ class Client:
         if prefix:
             qs.append("prefix=" + urllib.parse.quote(prefix))
         return self._req("GET", "/nodes?" + "&".join(qs)).get("results", [])
+
+    # ── documentos (migración 008) ─────────────────────────────────────────
+    def doc_upsert(self, doc: dict, chunks: list[dict],
+                   timeout: float | None = None) -> dict:
+        """Alta/reingesta de un documento con sus fragmentos ya embebidos (768).
+
+        El payload pesa (vectores); se usa un timeout propio más largo.
+        """
+        payload = dict(doc)
+        payload["chunks"] = chunks
+        old = self.timeout
+        if timeout is not None:
+            self.timeout = timeout
+        try:
+            return self._req("POST", "/documents", payload)
+        finally:
+            self.timeout = old
+
+    def doc_search(self, q: str, limit: int = 8, doc: str | None = None,
+                   tags: list[str] | None = None) -> dict:
+        body: dict = {"q": q}
+        if doc:
+            body["doc"] = doc
+        if tags:
+            body["tags"] = list(tags)
+        return self._req("POST", f"/doc/search?limit={limit}", body)
+
+    def doc_ask(self, question: str, limit: int = 8, doc: str | None = None,
+                tags: list[str] | None = None) -> dict:
+        body: dict = {"question": question}
+        if doc:
+            body["doc"] = doc
+        if tags:
+            body["tags"] = list(tags)
+        return self._req("POST", f"/doc/ask?limit={limit}", body)
+
+    def doc_list(self, tag: str | None = None, q: str | None = None,
+                 limit: int = 50, offset: int = 0) -> list[dict]:
+        import urllib.parse
+        qs = [f"limit={limit}", f"offset={offset}"]
+        if tag:
+            qs.append("tag=" + urllib.parse.quote(tag))
+        if q:
+            qs.append("q=" + urllib.parse.quote(q))
+        return self._req("GET", "/documents?" + "&".join(qs)).get("results", [])
+
+    def doc_get(self, slug: str) -> dict | None:
+        """Metadatos + secciones de un documento; None si no existe."""
+        import urllib.parse
+        try:
+            return self._req("GET", "/documents/" + urllib.parse.quote(slug))
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                return None
+            raise
+
+    def doc_lookup(self, sha: str | None = None,
+                   content_sha: str | None = None) -> dict:
+        """¿Ya está ingerido este fichero (sha256) o este texto (content_sha)?"""
+        import urllib.parse
+        qs = []
+        if sha:
+            qs.append("sha=" + urllib.parse.quote(sha))
+        if content_sha:
+            qs.append("content_sha=" + urllib.parse.quote(content_sha))
+        return self._req("GET", "/documents/lookup?" + "&".join(qs))
+
+    def doc_read(self, slug: str, chunk: int | None = None, offset: int = 0,
+                 limit: int = 20) -> dict:
+        import urllib.parse
+        qs = [f"offset={offset}", f"limit={limit}"]
+        if chunk is not None:
+            qs.append(f"chunk={int(chunk)}")
+        path = f"/documents/{urllib.parse.quote(slug)}/read?" + "&".join(qs)
+        return self._req("GET", path)
+
+    def doc_delete(self, slug: str) -> dict:
+        import urllib.parse
+        return self._req("DELETE", "/documents/" + urllib.parse.quote(slug))
